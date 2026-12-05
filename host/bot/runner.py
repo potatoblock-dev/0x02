@@ -47,8 +47,9 @@ def build_bot() -> ChatBot:
     chat_llm = build_chat_llm(
         settings,
         prompts=PromptBook(catalog, gate=gate, stickers=stickers),
+        policy_provider=gate.current,
     )
-    archive_llm = build_archive_llm(settings)
+    archive_llm = build_archive_llm(settings, policy_provider=gate.current)
     db_path = settings.data_dir / "bot.sqlite3"
     memory = MemoryStore(db_path, settings.memory_max_turns)
     # Ring size follows reply_policy; ChatBot re-reads cap on each append.

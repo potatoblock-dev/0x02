@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QDoubleSpinBox,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -1083,6 +1084,7 @@ class AdminWindow(QMainWindow):
         self._policy_body = ""
         self._policy_checks: dict[str, QCheckBox] = {}
         self._policy_spins: dict[str, QSpinBox] = {}
+        self._policy_floats: dict[str, QDoubleSpinBox] = {}
         self._policy_lines: dict[str, QLineEdit] = {}
 
         check_specs = (
@@ -1135,6 +1137,35 @@ class AdminWindow(QMainWindow):
             caption.setToolTip(spin.toolTip())
             spin.valueChanged.connect(self._mark_policy_dirty)
             self._policy_spins[key] = spin
+            numbers.addWidget(caption, row, col)
+            numbers.addWidget(spin, row, col + 1)
+        float_specs = (
+            (
+                "chat_temperature",
+                "回复随机度",
+                "回复时的采样随机度。0 最稳，1 更发散，上限 2。",
+            ),
+            (
+                "archive_temperature",
+                "档案随机度",
+                "印象/群文化/知识库摘要的随机度。低温更稳定，建议低于回复值。",
+            ),
+        )
+        float_start = len(number_specs)
+        for offset, (key, label, tip) in enumerate(float_specs):
+            index = float_start + offset
+            row, col = divmod(index, 2)
+            col *= 2
+            caption = QLabel(label)
+            spin = QDoubleSpinBox()
+            spin.setDecimals(2)
+            spin.setSingleStep(0.1)
+            spin.setRange(0.0, 2.0)
+            spin.setMinimumWidth(88)
+            spin.setToolTip(tip + " 可直接键入数字。")
+            caption.setToolTip(spin.toolTip())
+            spin.valueChanged.connect(self._mark_policy_dirty)
+            self._policy_floats[key] = spin
             numbers.addWidget(caption, row, col)
             numbers.addWidget(spin, row, col + 1)
         box.addLayout(numbers)
@@ -2396,6 +2427,8 @@ class AdminWindow(QMainWindow):
             widget.setChecked(bool(values.get(key)))
         for key, widget in self._policy_spins.items():
             widget.setValue(int(values.get(key) or 0))
+        for key, widget in self._policy_floats.items():
+            widget.setValue(float(values.get(key) or 0.0))
         for key, widget in self._policy_lines.items():
             items = values.get(key) or []
             widget.setText(", ".join(str(item) for item in items))
@@ -2411,6 +2444,9 @@ class AdminWindow(QMainWindow):
         }
         values.update(
             {key: widget.value() for key, widget in self._policy_spins.items()}
+        )
+        values.update(
+            {key: widget.value() for key, widget in self._policy_floats.items()}
         )
         values.update(
             {

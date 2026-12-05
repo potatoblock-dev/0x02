@@ -6,21 +6,37 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from bot.config import Settings
 
+if TYPE_CHECKING:
+    from bot.reply_policy import ReplySettings
+
 _log = logging.getLogger(__name__)
+_DEFAULT_ARCHIVE_TEMPERATURE = 0.3
 
 
 class ArchiveLLM:
     """Call an OpenAI-compatible endpoint for archive/profile rewrites only."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        policy_provider: Callable[[], ReplySettings] | None = None,
+    ) -> None:
         self._settings = settings
+        self._policy_provider = policy_provider
         self._slot = threading.Lock()
+
+    def _archive_temperature(self) -> float:
+        """Read archive sampling temperature from the live reply policy when available."""
+        if self._policy_provider is None:
+            return _DEFAULT_ARCHIVE_TEMPERATURE
+        return float(self._policy_provider().archive_temperature)
 
     def is_configured(self) -> bool:
         """True when an archive (or fallen-back chat) API key is present."""
@@ -92,7 +108,7 @@ class ArchiveLLM:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_text},
             ],
-            "temperature": 0.3,
+            "temperature": self._archive_temperature(),
             "max_tokens": max_tokens,
             "thinking": {"type": "disabled"},
         }

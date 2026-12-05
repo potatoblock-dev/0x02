@@ -9,8 +9,9 @@ import logging
 import mimetypes
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -19,18 +20,28 @@ from bot.llm import tools as llm_tools
 from bot.personas.catalog import PersonaCatalog
 from bot.prompt_book import PromptBook
 
+if TYPE_CHECKING:
+    from bot.reply_policy import ReplySettings
+
 _log = logging.getLogger(__name__)
 
 # Fixed system notice when the API key is missing or the chat call fails — never echo user text.
 # Leading "# [系统]" marks non-persona output so operators can tell faults from roleplay.
 LLM_UNAVAILABLE_REPLY = "# [系统] 语言模型当前不可用，本次未能生成回复。"
+_DEFAULT_CHAT_TEMPERATURE = 0.7
 
 
 class LLMClient:
     """Call an OpenAI-compatible /chat/completions endpoint."""
 
-    def __init__(self, settings: Settings, prompts: PromptBook | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        prompts: PromptBook | None = None,
+        policy_provider: Callable[[], ReplySettings] | None = None,
+    ) -> None:
         self._settings = settings
+        self._policy_provider = policy_provider
         if prompts is not None:
             self._prompts = prompts
         else:
@@ -43,6 +54,12 @@ class LLMClient:
                 policy_path=settings.reply_policy_path,
             )
         self._slot = threading.Lock()
+
+    def _chat_temperature(self) -> float:
+        """Read chat sampling temperature from the live reply policy when available."""
+        if self._policy_provider is None:
+            return _DEFAULT_CHAT_TEMPERATURE
+        return float(self._policy_provider().chat_temperature)
 
     def is_configured(self) -> bool:
         """True when an API key is present so we can call a model."""
@@ -196,7 +213,7 @@ class LLMClient:
             payload: dict[str, Any] = {
                 "model": self._settings.llm_model,
                 "messages": messages,
-                "temperature": 0.7,
+                "temperature": self._chat_temperature(),
                 "max_tokens": 400,
                 "thinking": {"type": "disabled"},
             }
@@ -233,7 +250,7 @@ class LLMClient:
         payload = {
             "model": self._settings.llm_model,
             "messages": messages,
-            "temperature": 0.7,
+            "temperature": self._chat_temperature(),
             "max_tokens": 400,
             "thinking": {"type": "disabled"},
         }

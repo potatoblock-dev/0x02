@@ -77,8 +77,27 @@ class ReplySettings:
     transcript_max_messages: int = 1000
     # Observe digest also fires when this many new lines accumulate (OR interval).
     observe_digest_min_messages: int = 5
+    # Sampling temperature for chat replies (OpenAI-compatible /chat/completions).
+    chat_temperature: float = 0.7
+    # Sampling temperature for archive digests (impressions / culture / knowledge).
+    archive_temperature: float = 0.3
     anti_injection: tuple[str, ...] = ()
     stay_on_prompt: tuple[str, ...] = ()
+
+
+TEMPERATURE_MIN = 0.0
+TEMPERATURE_MAX = 2.0
+
+
+def clamp_temperature(value: object) -> float:
+    """Clamp a raw toml/UI value into the API's legal temperature range."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return TEMPERATURE_MIN
+    if number != number:  # NaN
+        return TEMPERATURE_MIN
+    return max(TEMPERATURE_MIN, min(TEMPERATURE_MAX, number))
 
 
 def default_settings() -> ReplySettings:
@@ -168,6 +187,12 @@ def load_reply_settings(path: Path) -> ReplySettings:
                 )
             ),
         ),
+        chat_temperature=clamp_temperature(
+            data.get("chat_temperature", base.chat_temperature)
+        ),
+        archive_temperature=clamp_temperature(
+            data.get("archive_temperature", base.archive_temperature)
+        ),
         anti_injection=_string_tuple(data.get("anti_injection")),
         stay_on_prompt=_string_tuple(data.get("stay_on_prompt")),
     )
@@ -249,11 +274,20 @@ _POLICY_INT_KEYS = (
     "transcript_max_messages",
 )
 _POLICY_LIST_KEYS = ("require_keywords", "skip_keywords", "bot_names")
+_POLICY_FLOAT_KEYS = ("chat_temperature", "archive_temperature")
 # Loader clamps; the form uses the same floors so a save matches what the bot reads.
 _POLICY_INT_MIN = {
     "transcript_max_messages": 10,
     "observe_digest_min_messages": 1,
 }
+
+
+def _render_toml_float(value: float) -> str:
+    """Render a float for toml so 0.7 stays 0.7 and 1.0 stays 1.0 (not 1)."""
+    text = f"{float(value):.2f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        text = f"{text}.0"
+    return text
 
 
 def read_policy_form(text: str) -> dict[str, object]:
@@ -272,6 +306,11 @@ def read_policy_form(text: str) -> dict[str, object]:
             values[key] = int(float(data[key]))
         else:
             values[key] = int(getattr(base, key))
+    for key in _POLICY_FLOAT_KEYS:
+        if key in data:
+            values[key] = clamp_temperature(data[key])
+        else:
+            values[key] = float(getattr(base, key))
     for key in _POLICY_LIST_KEYS:
         if key in data:
             values[key] = list(_string_tuple(data.get(key)))
@@ -301,6 +340,12 @@ def apply_policy_form(text: str, values: dict[str, object]) -> str:
             number = int(float(raw_number))
         number = max(_POLICY_INT_MIN.get(key, 0), number)
         raw = upsert_toml_assignment(raw, key, str(number))
+    for key in _POLICY_FLOAT_KEYS:
+        if key not in values:
+            continue
+        raw = upsert_toml_assignment(
+            raw, key, _render_toml_float(clamp_temperature(values[key]))
+        )
     for key in _POLICY_LIST_KEYS:
         if key not in values:
             continue
