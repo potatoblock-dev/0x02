@@ -91,6 +91,17 @@ class WeJamHands:
             detail = str(getattr(result, "detail", "") or "")
             raise HandsRejected(detail or "send_text failed")
 
+    def send_image(self, chat: str, data: bytes, mime: str = "") -> None:
+        """Paste-send image/GIF bytes. Unsupported bridges raise HandsRejected."""
+        send = getattr(self._client, "send_image", None)
+        if not callable(send):
+            raise HandsRejected("send_image unsupported on this bridge")
+        with self._lock:
+            result = _call(lambda: send(chat, data, mime))
+        if not bool(getattr(result, "ok", False)):
+            detail = str(getattr(result, "detail", "") or "")
+            raise HandsRejected(detail or "send_image failed")
+
     def login_status(self) -> LoginStatus:
         """Map the proto login phase onto a PHASE_* string."""
         with self._lock:
@@ -159,7 +170,11 @@ class WeJamHands:
         if not bool(getattr(resp, "ok", False)):
             detail = str(getattr(resp, "detail", "") or "")
             raise HandsRejected(detail or "capture_message_media failed")
-        return [_media(row) for row in getattr(resp, "attachments", ()) or ()]
+        return [
+            item
+            for item in (_media(row) for row in getattr(resp, "attachments", ()) or ())
+            if item.path
+        ]
 
 
 def _call(fn):
@@ -210,10 +225,14 @@ def _conversation(row: object) -> Conversation:
 
 
 def _media(row: object) -> MediaAttachment:
-    """Copy one MediaAttachment protobuf row."""
+    """Copy one MediaAttachment protobuf row onto a host-readable path when needed."""
+    from bot.media_fetch import materialize_media_path
+
+    raw_path = str(getattr(row, "path", "") or "")
+    host_path = materialize_media_path(raw_path) if raw_path else ""
     return MediaAttachment(
         kind=str(getattr(row, "kind", "") or ""),
-        path=str(getattr(row, "path", "") or ""),
+        path=host_path or raw_path,
         sha256=str(getattr(row, "sha256", "") or ""),
         sampled=bool(getattr(row, "sampled", False)),
         frame_index=int(getattr(row, "frame_index", 0) or 0),
@@ -222,7 +241,11 @@ def _media(row: object) -> MediaAttachment:
 
 def _seen_message(message: object, *, chat_type: str = "", unread: int = 0) -> SeenMessage:
     """Copy one wire Message onto SeenMessage including optional attachments."""
-    attachments = tuple(_media(row) for row in getattr(message, "attachments", ()) or ())
+    attachments = tuple(
+        item
+        for item in (_media(row) for row in getattr(message, "attachments", ()) or ())
+        if item.path
+    )
     return SeenMessage(
         chat=str(getattr(message, "chat", "") or "").strip(),
         text=str(getattr(message, "text", "") or "").strip(),
@@ -236,6 +259,8 @@ def _seen_message(message: object, *, chat_type: str = "", unread: int = 0) -> S
         index=int(getattr(message, "index", 0) or 0),
         stable_id=str(getattr(message, "stable_id", "") or ""),
         attachments=attachments,
+        quote_text=str(getattr(message, "quote_text", "") or "").strip(),
+        quote_sender=str(getattr(message, "quote_sender", "") or "").strip(),
     )
 
 
@@ -254,7 +279,12 @@ def _messages_from_event(event: object) -> Iterator[SeenMessage]:
             continue
         seen = _seen_message(message, unread=unread)
         content_type = (seen.content_type or "text").strip().lower() or "text"
-        if not seen.text and content_type == "text" and not seen.attachments:
+        if (
+            not seen.text
+            and not seen.quote_text
+            and content_type == "text"
+            and not seen.attachments
+        ):
             continue
         msg_chat = seen.chat or chat
         yield SeenMessage(
@@ -270,4 +300,6 @@ def _messages_from_event(event: object) -> Iterator[SeenMessage]:
             index=seen.index,
             stable_id=seen.stable_id,
             attachments=seen.attachments,
+            quote_text=seen.quote_text,
+            quote_sender=seen.quote_sender,
         )

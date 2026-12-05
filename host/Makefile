@@ -46,7 +46,7 @@ status:  ## 查看服务与微信状态
 
 # ---------- 测试 ----------
 test-bot:  ## 宿主闲聊 bot 单测（不需要已登录微信）
-	$(PYTHON) -m pytest tests/test_bot_*.py tests/test_agent_*.py -q
+	$(PYTHON) -m pytest tests/test_bot_*.py tests/test_admin_*.py -q
 
 test: test-bot  ## 默认离线单测（CI / 日常）
 

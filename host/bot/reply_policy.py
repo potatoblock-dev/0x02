@@ -223,6 +223,148 @@ def upsert_context_message_limit_text(text: str, limit: int) -> str:
     )
 
 
+# Scalar fields the console form edits. Prompt-evolution keys stay on the 进化 page.
+_POLICY_BOOL_KEYS = (
+    "enabled",
+    "c2c",
+    "group",
+    "on_text",
+    "on_image",
+    "on_voice",
+    "group_unmentioned",
+    "unmentioned_need_hook",
+    "unmentioned_off_peak_only",
+    "group_culture_auto",
+    "knowledge_auto",
+)
+_POLICY_INT_KEYS = (
+    "min_interval_seconds",
+    "max_per_session_per_minute",
+    "unmentioned_cooldown_seconds",
+    "unmentioned_thread_minutes",
+    "context_message_limit",
+    "context_recent_focus",
+    "observe_min_interval_seconds",
+    "observe_digest_min_messages",
+    "transcript_max_messages",
+)
+_POLICY_LIST_KEYS = ("require_keywords", "skip_keywords", "bot_names")
+# Loader clamps; the form uses the same floors so a save matches what the bot reads.
+_POLICY_INT_MIN = {
+    "transcript_max_messages": 10,
+    "observe_digest_min_messages": 1,
+}
+
+
+def read_policy_form(text: str) -> dict[str, object]:
+    """Read console form values from a policy body. Missing keys use defaults.
+
+    Invalid toml yields defaults so the form can still open; the caller keeps
+    the original text and only rewrites assignment lines on save.
+    """
+    base = default_settings()
+    data = _toml_dict(text)
+    values: dict[str, object] = {}
+    for key in _POLICY_BOOL_KEYS:
+        values[key] = bool(data[key]) if key in data else bool(getattr(base, key))
+    for key in _POLICY_INT_KEYS:
+        if key in data:
+            values[key] = int(float(data[key]))
+        else:
+            values[key] = int(getattr(base, key))
+    for key in _POLICY_LIST_KEYS:
+        if key in data:
+            values[key] = list(_string_tuple(data.get(key)))
+        else:
+            values[key] = list(getattr(base, key))
+    if "speak_mode" in data:
+        values["speak_mode"] = normalize_speak_mode(data.get("speak_mode"))
+    else:
+        values["speak_mode"] = base.speak_mode
+    return values
+
+
+def apply_policy_form(text: str, values: dict[str, object]) -> str:
+    """Upsert console fields into toml text. Comments and other keys stay."""
+    raw = text or ""
+    for key in _POLICY_BOOL_KEYS:
+        if key not in values:
+            continue
+        raw = upsert_toml_assignment(raw, key, "true" if values[key] else "false")
+    for key in _POLICY_INT_KEYS:
+        if key not in values:
+            continue
+        raw_number = values[key]
+        if isinstance(raw_number, bool) or not isinstance(raw_number, (int, float, str)):
+            number = 0
+        else:
+            number = int(float(raw_number))
+        number = max(_POLICY_INT_MIN.get(key, 0), number)
+        raw = upsert_toml_assignment(raw, key, str(number))
+    for key in _POLICY_LIST_KEYS:
+        if key not in values:
+            continue
+        raw = upsert_toml_assignment(
+            raw, key, _render_inline_string_list(values[key])
+        )
+    if "speak_mode" in values:
+        raw = upsert_speak_mode_text(raw, str(values["speak_mode"]))
+    return raw
+
+
+def upsert_toml_assignment(text: str, key: str, rendered: str) -> str:
+    """Replace one top-level `key = ...` line, or append it.
+
+    The key must match exactly, so `group` does not rewrite `group_unmentioned`.
+    A trailing same-line comment is kept when the value itself contains no `#`.
+    """
+    raw = text or ""
+    pattern = re.compile(rf"(?m)^([ \t]*{re.escape(key)}[ \t]*=[ \t]*)(.*)$")
+    match = pattern.search(raw)
+    if match is None:
+        line = f"{key} = {rendered}"
+        if not raw.strip():
+            return line + "\n"
+        return raw.rstrip() + "\n" + line + "\n"
+    rest = match.group(2)
+    comment = ""
+    hash_at = rest.find(" #")
+    if hash_at >= 0 and "[" not in rest[:hash_at]:
+        comment = rest[hash_at:]
+    return raw[: match.start(2)] + rendered + comment + raw[match.end(2) :]
+
+
+def _render_inline_string_list(value: object) -> str:
+    """Render a one-line TOML string array, escaping quotes and backslashes."""
+    if isinstance(value, str):
+        items = [part.strip() for part in value.replace("，", ",").split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        items = []
+    if not items:
+        return "[]"
+    parts: list[str] = []
+    for item in items:
+        escaped = item.replace("\\", "\\\\").replace('"', '\\"')
+        parts.append(f'"{escaped}"')
+    return "[" + ", ".join(parts) + "]"
+
+
+def _toml_dict(text: str) -> dict[str, object]:
+    """Parse toml into a dict. Empty or invalid text yields an empty dict."""
+    raw = text or ""
+    if not raw.strip():
+        return {}
+    try:
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
 def upsert_prompt_evolution_auto_text(text: str, enabled: bool) -> str:
     """Replace or append prompt_evolution_auto without dropping comments."""
     flag = "true" if enabled else "false"
@@ -446,6 +588,25 @@ def _toml_array_end(text: str, open_bracket: int) -> int:
     return -1
 
 
+class _SlotReservation:
+    """One decide() rate-limit reservation that can be confirmed or abandoned."""
+
+    __slots__ = ("hit_keys", "unat_gid", "unat_prev", "unat_had")
+
+    def __init__(
+        self,
+        hit_keys: list[str],
+        *,
+        unat_gid: str = "",
+        unat_prev: float | None = None,
+        unat_had: bool = False,
+    ) -> None:
+        self.hit_keys = list(hit_keys)
+        self.unat_gid = unat_gid
+        self.unat_prev = unat_prev
+        self.unat_had = unat_had
+
+
 class ReplyGate:
     """Decide whether to reply; re-reads toml when the file mtime changes."""
 
@@ -456,12 +617,9 @@ class ReplyGate:
         self._hits: dict[str, list[float]] = {}
         self._unat_at: dict[str, float] = {}
         self._last_bot_reply: dict[str, float] = {}
-        # Keys / un-@ stamp reserved by the last successful decide(); cleared on
-        # confirm (send) or abandon (enrich/LLM/send aborted with no reply).
-        self._pending_hit_keys: list[str] = []
-        self._pending_unat_gid: str = ""
-        self._pending_unat_prev: float | None = None
-        self._pending_unat_had: bool = False
+        # Per-thread stack of decide() reservations (coalescer runs one session
+        # per thread; cross-session must not clobber a single global pending).
+        self._tls = threading.local()
         self._lock = threading.RLock()
 
     def note_bot_reply(self, session_id: str, now: float | None = None) -> None:
@@ -516,13 +674,26 @@ class ReplyGate:
                 return "c2c_off"
             user_text = message.user_text
             content_type = (message.content_type or "text").strip().lower() or "text"
-            has_media = bool(message.image_paths) or content_type != "text"
-            if not user_text.strip() and not has_media:
-                return "kind_off"
-            if user_text.strip() and not policy.on_text:
-                return "kind_off"
-            if not user_text.strip() and has_media and not policy.on_image:
-                return "kind_off"
+            # Voice is gated by on_voice; empty/placeholder STT never reaches the LLM.
+            if content_type == "voice":
+                if not policy.on_voice:
+                    return "kind_off"
+                if _is_empty_voice_body(message):
+                    return "voice_empty"
+                if not policy.on_text:
+                    return "kind_off"
+            elif content_type in {"image", "emotion"}:
+                # Capture may still fill image_paths after decide; only gate on_image.
+                if not policy.on_image:
+                    return "kind_off"
+            else:
+                has_media = bool(message.image_paths) or content_type != "text"
+                if not user_text.strip() and not has_media:
+                    return "kind_off"
+                if user_text.strip() and not policy.on_text:
+                    return "kind_off"
+                if not user_text.strip() and has_media and not policy.on_image:
+                    return "kind_off"
             if (
                 policy.require_keywords
                 and user_text.strip()
@@ -539,8 +710,18 @@ class ReplyGate:
                 reason = self._rate_limit(message.session_id, policy, stamp)
                 if reason:
                     return reason
-                self._begin_reservation(hit_keys=[message.session_id])
-                self._record_hit(message.session_id, stamp)
+                # One WeChat line can arrive twice: preview with empty sender
+                # (session=chat) then again with nickname (session=chat:nick).
+                # Session cooldown alone cannot stop that double reply.
+                hit_keys = [message.session_id]
+                dup = self._duplicate_inbound(message, policy, stamp)
+                if dup is not None:
+                    return dup
+                hit_keys.extend(self._dedupe_keys(message))
+                self._begin_reservation(hit_keys=hit_keys)
+                for key in hit_keys:
+                    if key:
+                        self._record_hit(key, stamp)
                 return None
             mode = normalize_speak_mode(policy.speak_mode)
             if mode == SPEAK_MENTION_QUOTE:
@@ -572,28 +753,38 @@ class ReplyGate:
     def confirm_reply_slot(self) -> None:
         """Keep decide() rate-limit hits after a reply was actually delivered."""
         with self._lock:
-            self._clear_reservation()
+            self._pop_reservation()
 
     def abandon_reply_slot(self) -> None:
         """Undo decide() hits/cooldown when handle aborts before a delivered reply."""
         with self._lock:
-            for key in self._pending_hit_keys:
+            pending = self._pop_reservation()
+            if pending is None:
+                return
+            for key in pending.hit_keys:
                 hits = self._hits.get(key)
                 if hits:
                     hits.pop()
                     if not hits:
                         del self._hits[key]
-            gid = self._pending_unat_gid
+            gid = pending.unat_gid
             if gid:
-                if self._pending_unat_had:
-                    prev = self._pending_unat_prev
+                if pending.unat_had:
+                    prev = pending.unat_prev
                     if prev is None:
                         self._unat_at.pop(gid, None)
                     else:
                         self._unat_at[gid] = prev
                 else:
                     self._unat_at.pop(gid, None)
-            self._clear_reservation()
+
+    def _reservation_stack(self) -> list[_SlotReservation]:
+        """Return this thread's pending decide() reservations."""
+        stack = getattr(self._tls, "stack", None)
+        if stack is None:
+            stack = []
+            self._tls.stack = stack
+        return stack
 
     def _begin_reservation(
         self,
@@ -603,18 +794,22 @@ class ReplyGate:
         unat_prev: float | None = None,
         unat_had: bool = False,
     ) -> None:
-        """Remember which decide() side effects to roll back on abandon."""
-        self._pending_hit_keys = list(hit_keys)
-        self._pending_unat_gid = unat_gid
-        self._pending_unat_prev = unat_prev
-        self._pending_unat_had = unat_had
+        """Push a decide() reservation for this thread (rolled back on abandon)."""
+        self._reservation_stack().append(
+            _SlotReservation(
+                hit_keys,
+                unat_gid=unat_gid,
+                unat_prev=unat_prev,
+                unat_had=unat_had,
+            )
+        )
 
-    def _clear_reservation(self) -> None:
-        """Drop pending reservation metadata without touching hit lists."""
-        self._pending_hit_keys = []
-        self._pending_unat_gid = ""
-        self._pending_unat_prev = None
-        self._pending_unat_had = False
+    def _pop_reservation(self) -> _SlotReservation | None:
+        """Pop this thread's newest reservation, or None when empty."""
+        stack = self._reservation_stack()
+        if not stack:
+            return None
+        return stack.pop()
 
     def _reload_if_changed(self) -> None:
         """Reload toml when it appears or its mtime changes."""
@@ -655,6 +850,38 @@ class ReplyGate:
         hits = self._hits.setdefault(session_id, [])
         hits.append(now)
 
+    def _dedupe_window(self, policy: ReplySettings) -> float:
+        """Seconds to treat a second Watch/preview of the same chat line as a duplicate."""
+        # Long enough to cover preview→full re-delivery; short enough for two real @s.
+        return min(30.0, max(8.0, float(policy.min_interval_seconds) * 0.25))
+
+    def _dedupe_keys(self, message: IncomingTurn) -> list[str]:
+        """Keys that identify the same inbound across empty/filled sender splits."""
+        keys: list[str] = []
+        chat = message.chat.strip()
+        if chat:
+            keys.append(f"chat:{chat}")
+        mid = (message.msg_id or "").strip()
+        if mid:
+            keys.append(f"msgid:{mid}")
+        return keys
+
+    def _interval_hit(self, key: str, now: float, window: float) -> bool:
+        """True when *key* was recorded within *window* seconds."""
+        hits = [t for t in self._hits.get(key, []) if now - t < max(window, 60.0)]
+        self._hits[key] = hits
+        return bool(hits and now - hits[-1] < window)
+
+    def _duplicate_inbound(
+        self, message: IncomingTurn, policy: ReplySettings, now: float
+    ) -> str | None:
+        """Skip when the same chat line is already being answered under another session_id."""
+        window = self._dedupe_window(policy)
+        for key in self._dedupe_keys(message):
+            if self._interval_hit(key, now, window):
+                return "dup_inbound"
+        return None
+
 
 def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
     """True if any keyword appears in text (case-insensitive)."""
@@ -688,11 +915,54 @@ def _looks_like_group_broadcast(text: str) -> bool:
     return False
 
 
+_VOICE_PLACEHOLDERS = frozenset({"", "[语音]", "[消息]"})
+_IMAGE_PLACEHOLDERS = frozenset(
+    {"", "[图片]", "[动画表情]", "[表情]", "[消息]"}
+)
+
+
+def is_image_placeholder_text(text: str) -> bool:
+    """True when *text* is a WeChat image/emotion session-list placeholder."""
+    return (text or "").strip() in _IMAGE_PLACEHOLDERS
+
+
+def is_voice_placeholder_text(text: str) -> bool:
+    """True when *text* is a WeChat voice session-list placeholder."""
+    return (text or "").strip() in _VOICE_PLACEHOLDERS
+
+
+def _is_empty_voice_body(message: IncomingTurn) -> bool:
+    """True when voice STT left only a placeholder or blank body."""
+    if is_voice_placeholder_text(message.text or ""):
+        return True
+    return is_voice_placeholder_text(message.user_text)
+
+
+def _is_empty_image_body(message: IncomingTurn) -> bool:
+    """True when an image/emotion turn has only a WeChat placeholder body."""
+    if is_image_placeholder_text(message.text or ""):
+        return True
+    return is_image_placeholder_text(message.user_text)
+
+
+def is_empty_image_turn(message: IncomingTurn) -> bool:
+    """True when image/emotion capture left nothing for the vision model."""
+    content_type = (message.content_type or "text").strip().lower() or "text"
+    if content_type not in {"image", "emotion"}:
+        return False
+    if message.image_paths:
+        return False
+    return _is_empty_image_body(message)
+
+
 def is_addressed(message: IncomingTurn, names: tuple[str, ...]) -> bool:
-    """Private chats always count as addressed; groups need a bot name in the text."""
+    """Private chats always count as addressed; groups need a bot name in the text.
+
+    Use the current bubble body only — quoted cite text must not count as @.
+    """
     if not message.is_group:
         return True
-    return _mentions_bot_name(message.user_text, names)
+    return _mentions_bot_name(message.text, names)
 
 
 def _has_media_body(message: IncomingTurn) -> bool:

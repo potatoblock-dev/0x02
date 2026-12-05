@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from bot.archive_text import OBSERVE_NO_REPLY
@@ -20,8 +21,15 @@ from bot.llm.types import ChatCompleter
 from bot.memory.store import MemoryStore
 from bot.prompt_evolution.store import PromptEvolutionStore
 from bot.prompt_evolution.writer import PromptEvolutionWriter
-from bot.reply import TextSender, strip_sticker_markers
-from bot.reply_policy import ReplyGate, is_addressed
+from bot.mental_draft import parse_mental_draft
+from bot.reply import TextSender, memory_reply_text
+from bot.reply_policy import (
+    ReplyGate,
+    is_addressed,
+    is_empty_image_turn,
+    is_image_placeholder_text,
+    is_voice_placeholder_text,
+)
 from bot.transcript.focus import apply_recent_focus
 from bot.transcript.store import TranscriptRow, TranscriptStore
 
@@ -78,6 +86,7 @@ class ChatBot:
         self._transcript = transcript
         self._identity = identity
         # Observe digest: last run time, pending counts, and last digested row id.
+        self._observe_lock = threading.RLock()
         self._observe_last: dict[str, float] = {}
         self._observe_pending: dict[str, int] = {}
         self._observe_watermark: dict[str, int] = {}
@@ -121,28 +130,46 @@ class ChatBot:
             return mi == li
         return False
 
-    def _apply_latest(self, message: IncomingTurn, latest: SeenMessage) -> IncomingTurn:
-        """Merge ReadLatest onto the inbound turn; refuse to overwrite a different bubble."""
-        bridge_type = _normalize_chat_type(latest.chat_type)
-        if not self._latest_is_same_bubble(message, latest):
-            # Ambiguous / mismatched latest: only fill blank routing fields.
-            sender = message.sender.strip() or (latest.sender or "").strip()
-            chat_type = message.chat_type or bridge_type
-            if sender == message.sender and chat_type == message.chat_type:
-                return message
-            return IncomingTurn(
-                chat=message.chat,
-                sender=sender,
-                text=message.text,
-                preview_only=message.preview_only,
-                from_self=message.from_self,
-                chat_type=chat_type,
-                msg_id=message.msg_id,
-                unread=message.unread,
-                content_type=message.content_type,
-                index=message.index,
-                image_paths=message.image_paths,
+    def _preview_media_trusts_latest(
+        self, message: IncomingTurn, latest: SeenMessage
+    ) -> bool:
+        """True when a global-watch preview should take ReadLatest media/voice fields.
+
+        Session-list previews use a different msg_id scheme and index=0, so the
+        strict same-bubble check never merges cropped attachments or STT text.
+        Trust latest only for image/emotion/voice previews without a reliable
+        bubble identity.
+        """
+        if not message.preview_only:
+            return False
+        latest_type = (latest.content_type or "text").strip().lower() or "text"
+        if latest_type not in {"image", "emotion", "voice"}:
+            return False
+        inbound_type = (message.content_type or "text").strip().lower() or "text"
+        if latest_type == "voice":
+            looks_media = inbound_type == "voice" or is_voice_placeholder_text(
+                message.text
             )
+        else:
+            looks_media = inbound_type in {
+                "image",
+                "emotion",
+            } or is_image_placeholder_text(message.text)
+        if not looks_media:
+            return False
+        mid = (message.msg_id or "").strip()
+        lid = (latest.message_id or "").strip()
+        if int(message.index or 0) <= 0:
+            return True
+        if mid and lid and mid != lid:
+            return True
+        return False
+
+    def _merge_full_latest(
+        self, message: IncomingTurn, latest: SeenMessage
+    ) -> IncomingTurn:
+        """Copy ReadLatest bubble fields (type/index/attachments/text) onto the turn."""
+        bridge_type = _normalize_chat_type(latest.chat_type)
         sender = latest.sender or message.sender
         content_type = (
             (latest.content_type or message.content_type or "text").strip().lower()
@@ -153,11 +180,30 @@ class ChatBot:
         if latest.attachments:
             image_paths = [a.path for a in latest.attachments if a.path]
         chat_type = bridge_type or message.chat_type
+        # Prefer full bubble text from ReadLatest (preview watch often truncates quotes).
+        text = (latest.text or "").strip() or message.text
+        quote_text = (
+            str(getattr(latest, "quote_text", "") or "").strip() or message.quote_text
+        )
+        quote_sender = (
+            str(getattr(latest, "quote_sender", "") or "").strip()
+            or message.quote_sender
+        )
+        if not quote_text:
+            from bot.quote_parse import parse_quote_message
+
+            parts = parse_quote_message(latest.text) or parse_quote_message(text)
+            if parts is not None:
+                content_type = "quote"
+                quote_text = parts.quote_text
+                quote_sender = parts.quote_sender or quote_sender
+                if parts.body.strip():
+                    text = parts.body.strip()
         return IncomingTurn(
             chat=message.chat,
             sender=sender,
-            text=message.text,
-            preview_only=message.preview_only,
+            text=text,
+            preview_only=False,
             from_self=message.from_self,
             chat_type=chat_type,
             msg_id=message.msg_id or (latest.message_id or ""),
@@ -165,6 +211,106 @@ class ChatBot:
             content_type=content_type,
             index=index,
             image_paths=tuple(image_paths),
+            quote_text=quote_text,
+            quote_sender=quote_sender,
+        )
+
+    def _apply_latest(self, message: IncomingTurn, latest: SeenMessage) -> IncomingTurn:
+        """Merge ReadLatest onto the inbound turn; refuse to overwrite a different bubble."""
+        bridge_type = _normalize_chat_type(latest.chat_type)
+        if self._latest_is_same_bubble(message, latest) or self._preview_media_trusts_latest(
+            message, latest
+        ):
+            return self._merge_full_latest(message, latest)
+        # Ambiguous / mismatched latest: only fill blank routing fields.
+        sender = message.sender.strip() or (latest.sender or "").strip()
+        chat_type = message.chat_type or bridge_type
+        if sender == message.sender and chat_type == message.chat_type:
+            return message
+        return IncomingTurn(
+            chat=message.chat,
+            sender=sender,
+            text=message.text,
+            preview_only=message.preview_only,
+            from_self=message.from_self,
+            chat_type=chat_type,
+            msg_id=message.msg_id,
+            unread=message.unread,
+            content_type=message.content_type,
+            index=message.index,
+            image_paths=message.image_paths,
+            quote_text=message.quote_text,
+            quote_sender=message.quote_sender,
+        )
+
+    def _enrich_quote_context(self, message: IncomingTurn) -> IncomingTurn:
+        """Fill missing quote cite from ReadLatest / near context when body is thin.
+
+        Linux WeChat a11y often omits the grey citation block; when the user only
+        sends ``@bot`` while quoting, recover the prior inbound line as a weak cite.
+        """
+        if message.quote_text.strip():
+            return message
+        thin = not message.body_without_mentions()
+        wants = thin or message.preview_only or message.quotes_bot
+        if not wants:
+            return message
+        # Prefer local transcript: previous non-self line in this chat.
+        prior = ""
+        prior_sender = ""
+        if self._transcript is not None:
+            rows = self._transcript.recent(message.chat, 8)
+            # Include all prior rows; the thin @ bubble may not be appended yet.
+            for row in reversed(rows):
+                if getattr(row, "from_self", False):
+                    continue
+                body = str(getattr(row, "text", "") or "").strip()
+                if not body:
+                    continue
+                prior = body
+                prior_sender = str(getattr(row, "sender", "") or "").strip()
+                break
+        eyes = self._eyes
+        if not prior and eyes is not None:
+            read_context = getattr(eyes, "read_context", None)
+            if callable(read_context):
+                try:
+                    rows = read_context(message.chat, limit=5)
+                except HandsError as exc:
+                    _log.info("quote fallback read_context skipped: %s", exc)
+                    rows = []
+                for row in reversed(list(rows)[:-1] if rows else []):
+                    if row.from_self:
+                        continue
+                    body = (row.text or "").strip()
+                    if not body:
+                        continue
+                    prior = body
+                    prior_sender = (row.sender or "").strip()
+                    break
+        if not prior:
+            return message
+        _log.info(
+            "quote_fallback=context chat=%s cite=%r",
+            message.chat[:40],
+            prior[:60],
+        )
+        return IncomingTurn(
+            chat=message.chat,
+            sender=message.sender,
+            text=message.text,
+            preview_only=message.preview_only,
+            from_self=message.from_self,
+            chat_type=message.chat_type,
+            msg_id=message.msg_id,
+            unread=message.unread,
+            content_type="quote"
+            if (message.content_type or "") == "quote"
+            else message.content_type,
+            index=message.index,
+            image_paths=message.image_paths,
+            quote_text=prior,
+            quote_sender=prior_sender or message.sender,
         )
 
     def _person_id(self, message: IncomingTurn) -> str:
@@ -266,7 +412,7 @@ class ChatBot:
 
         needs_gui_capture = (
             eyes is not None
-            and content_type == "emotion"
+            and content_type in {"emotion", "image"}
             and not image_paths
             and callable(getattr(eyes, "capture_message_media", None))
         )
@@ -289,12 +435,15 @@ class ChatBot:
             content_type=content_type,
             index=index,
             image_paths=tuple(image_paths),
+            quote_text=message.quote_text,
+            quote_sender=message.quote_sender,
         )
         return enriched, extra_history
 
     async def handle(self, message: IncomingTurn) -> None:
         """Run policy, LLM, send, then refresh impression / group culture / knowledge."""
         message = self._enrich_identity(message)
+        message = self._enrich_quote_context(message)
         _log.info(
             "inbound group=%s chat=%s nick=%s preview=%s text=%r",
             message.is_group,
@@ -309,115 +458,186 @@ class ChatBot:
         if skip:
             _log.info("skip reply reason=%s text=%r", skip, message.user_text[:80])
             return
-        # History from transcript before appending this inbound turn.
-        message, bridge_history = self._enrich_context_and_media(message)
-        self._append_inbound(message, source="allow")
-        user_text = message.user_text.strip()
-        if not user_text and not message.image_paths:
-            # decide() already reserved cooldown/cap; roll back when capture left nothing.
-            self._gate.abandon_reply_slot()
-            return
-        if message.is_group:
-            user_text = (
-                f"[群友] {message.username}\n{user_text}"
-                if user_text
-                else f"[群友] {message.username}\n（表情）"
+        slot_open = True
+        try:
+            # History from transcript before appending this inbound turn.
+            message, bridge_history = self._enrich_context_and_media(message)
+            self._append_inbound(message, source="allow")
+            user_text = message.user_text.strip()
+            if is_empty_image_turn(message):
+                _log.info(
+                    "skip reply reason=image_empty text=%r",
+                    message.user_text[:80],
+                )
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            if not user_text and not message.image_paths:
+                # decide() already reserved cooldown/cap; roll back when capture left nothing.
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            if message.is_group:
+                user_text = (
+                    f"[群友] {message.username}\n{user_text}"
+                    if user_text
+                    else f"[群友] {message.username}\n（表情）"
+                )
+            _log.info("正在回复 session=%s user=%s", message.session_id, message.username)
+            limit = (
+                max(1, self._gate.current().context_message_limit)
+                if self._gate.current().context_message_limit
+                else 0
             )
-        _log.info("正在回复 session=%s user=%s", message.session_id, message.username)
-        limit = max(1, self._gate.current().context_message_limit) if self._gate.current().context_message_limit else 0
-        if bridge_history:
-            history = bridge_history[-limit:] if limit else bridge_history
-        elif self._transcript is not None and limit:
-            # Prefer ring after append: drop the just-appended user line from history.
-            full = self._transcript.as_history(message.chat, limit + 1)
-            history = full[:-1] if full else []
-        else:
-            history = list(self._memory.history(message.session_id))
-        history = apply_recent_focus(
-            history, self._gate.current().context_recent_focus
-        )
-        person_id = self._person_id(message)
-        profile = self._impressions.touch(person_id, username=message.username)
-        speaker = str(profile.get("username") or message.username)
-        directory = self._impressions.directory_block(speaker_name=speaker)
-        others = self._impressions.others_block(exclude_key=person_id)
-        culture_text = ""
-        if (
-            message.is_group
-            and self._group_culture is not None
-            and message.group_id
-        ):
-            culture_text = str(
-                self._group_culture.load(message.group_id).get("culture") or ""
+            if bridge_history:
+                history = bridge_history[-limit:] if limit else bridge_history
+            elif self._transcript is not None and limit:
+                # Prefer ring after append: drop the just-appended user line from history.
+                full = self._transcript.as_history(message.chat, limit + 1)
+                history = full[:-1] if full else []
+            else:
+                history = list(self._memory.history(message.session_id))
+            history = apply_recent_focus(
+                history, self._gate.current().context_recent_focus
             )
-        evolution_text = ""
-        if (
-            message.is_group
-            and self._prompt_evolution is not None
-            and message.group_id
-        ):
-            evolution_text = str(
-                self._prompt_evolution.load_active(message.group_id).get("prompt") or ""
+            person_id = self._person_id(message)
+            profile = self._impressions.touch(person_id, username=message.username)
+            speaker = str(profile.get("username") or message.username)
+            directory = self._impressions.directory_block(speaker_name=speaker)
+            others = self._impressions.others_block(exclude_key=person_id)
+            culture_text = ""
+            culture_directory = ""
+            other_cultures = ""
+            if self._group_culture is not None:
+                if message.is_group and message.group_id:
+                    culture_text = str(
+                        self._group_culture.load(message.group_id).get("culture") or ""
+                    )
+                culture_directory = self._group_culture.directory_block()
+                other_cultures = self._group_culture.others_block(
+                    exclude_chat=message.group_id if message.is_group else ""
+                )
+            evolution_text = ""
+            if (
+                message.is_group
+                and self._prompt_evolution is not None
+                and message.group_id
+            ):
+                evolution_text = str(
+                    self._prompt_evolution.load_active(message.group_id).get("prompt")
+                    or ""
+                )
+            knowledge_text = ""
+            if self._knowledge is not None:
+                knowledge_text = self._knowledge.slices_for(message.user_text)
+            reply = await self._llm.complete(
+                history,
+                user_text,
+                impression=str(profile.get("impression") or ""),
+                directory=directory,
+                others=others,
+                group_culture=culture_text,
+                group_culture_directory=culture_directory,
+                other_group_cultures=other_cultures,
+                knowledge=knowledge_text,
+                prompt_evolution=evolution_text,
+                image_paths=message.image_paths,
             )
-        knowledge_text = ""
-        if self._knowledge is not None:
-            knowledge_text = self._knowledge.slices_for(message.user_text)
-        reply = await self._llm.complete(
-            history,
-            user_text,
-            impression=str(profile.get("impression") or ""),
-            directory=directory,
-            others=others,
-            group_culture=culture_text,
-            knowledge=knowledge_text,
-            prompt_evolution=evolution_text,
-            image_paths=message.image_paths,
-        )
-        reply = strip_sticker_markers(reply)
-        if not reply.strip():
-            _log.warning("empty llm reply session=%s", message.session_id)
-            self._gate.abandon_reply_slot()
-            return
-        if self._sender is None:
-            _log.warning("no sender bound; skipping send session=%s", message.session_id)
-            self._gate.abandon_reply_slot()
-            return
-        _log.info("正在发送 session=%s", message.session_id)
-        delivered = self._sender.send_bubbles(message.chat, reply)
-        if not delivered:
-            _log.warning("reply not delivered session=%s", message.session_id)
-            self._gate.abandon_reply_slot()
-            return
-        self._gate.confirm_reply_slot()
-        now = time.time()
-        self._gate.note_bot_reply(message.session_id, now)
-        policy = self._gate.current()
-        if message.is_group and not is_addressed(message, policy.bot_names):
-            self._gate.note_unmentioned_reply(message.group_id, now)
-        # Fallback copy must not enter memory — it poisons later turns (model
-        # then roleplays 「还是没连上」 even after the API is healthy again).
-        if reply.strip() == LLM_UNAVAILABLE_REPLY:
+            if not (reply or "").strip():
+                _log.warning("empty llm reply session=%s", message.session_id)
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            # Fallback copy: no mental draft; do not invent 想/回 around it.
+            if reply.strip() == LLM_UNAVAILABLE_REPLY:
+                draft = None
+                outbound = reply.strip()
+            else:
+                draft = parse_mental_draft(reply)
+                if draft.had_draft:
+                    _log.info(
+                        "心理活动 session=%s 回=%s 想=%r",
+                        message.session_id,
+                        (
+                            "是"
+                            if draft.should_reply is True
+                            else ("否" if draft.should_reply is False else "?")
+                        ),
+                        (draft.thought or "")[:120],
+                    )
+                if draft.should_reply is False:
+                    _log.info(
+                        "mental draft skip reply session=%s", message.session_id
+                    )
+                    self._gate.abandon_reply_slot()
+                    slot_open = False
+                    return
+                outbound = draft.body
+            if not (outbound or "").strip():
+                _log.info(
+                    "mental draft empty body session=%s; skip send",
+                    message.session_id,
+                )
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            if self._sender is None:
+                _log.warning(
+                    "no sender bound; skipping send session=%s", message.session_id
+                )
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            _log.info("正在发送 session=%s", message.session_id)
+            sent = self._sender.send_bubbles(message.chat, outbound)
+            if sent <= 0:
+                _log.warning("reply not delivered session=%s", message.session_id)
+                self._gate.abandon_reply_slot()
+                slot_open = False
+                return
+            # Any delivered bubble keeps the rate-limit hit (partial send included).
+            self._gate.confirm_reply_slot()
+            slot_open = False
+            # Fallback copy must not open un-@ threads or enter memory.
+            if outbound.strip() == LLM_UNAVAILABLE_REPLY:
+                _log.info(
+                    "replied with llm-unavailable fallback; skip memory session=%s",
+                    message.session_id,
+                )
+                return
+            now = time.time()
+            self._gate.note_bot_reply(message.session_id, now)
+            policy = self._gate.current()
+            if message.is_group and not is_addressed(message, policy.bot_names):
+                self._gate.note_unmentioned_reply(message.group_id, now)
+            known_ids = None
+            known_fn = getattr(self._sender, "known_ids", None)
+            if callable(known_fn):
+                known_ids = known_fn()
+            # Memory / transcript / archive get outbound body only — never 想/回.
+            memory_reply = memory_reply_text(outbound, known_ids=known_ids)
+            self._memory.append(message.session_id, "user", user_text)
+            self._memory.append(message.session_id, "assistant", memory_reply)
+            self._append_bot_reply(message.chat, memory_reply)
             _log.info(
-                "replied with llm-unavailable fallback; skip memory session=%s",
-                message.session_id,
+                "replied session=%s preview=%r", message.session_id, outbound[:80]
             )
-            return
-        self._memory.append(message.session_id, "user", user_text)
-        self._memory.append(message.session_id, "assistant", reply)
-        self._append_bot_reply(message.chat, reply)
-        _log.info("replied session=%s preview=%r", message.session_id, reply[:80])
-        await self._run_archive_writers(
-            message,
-            user_text=user_text,
-            assistant_text=reply,
-            speaker_name=speaker,
-            culture_text=culture_text,
-            write_knowledge=True,
-        )
+            await self._run_archive_writers(
+                message,
+                user_text=user_text,
+                assistant_text=outbound,
+                speaker_name=speaker,
+                culture_text=culture_text,
+                write_knowledge=True,
+            )
+        finally:
+            if slot_open:
+                self._gate.abandon_reply_slot()
 
     async def observe(self, message: IncomingTurn) -> None:
         """Listen-only: append transcript, batch-digest impression / culture."""
         message = self._enrich_identity(message)
+        message = self._enrich_quote_context(message)
         _log.info(
             "observe group=%s chat=%s nick=%s text=%r",
             message.is_group,
@@ -546,7 +766,8 @@ class ChatBot:
         """Count one inbound line toward the next archive digest for ``key``."""
         if not key:
             return
-        self._observe_pending[key] = self._observe_pending.get(key, 0) + 1
+        with self._observe_lock:
+            self._observe_pending[key] = self._observe_pending.get(key, 0) + 1
 
     def _observe_should_digest(
         self,
@@ -556,29 +777,31 @@ class ChatBot:
         min_messages: int,
     ) -> bool:
         """True when pending lines exist and interval or count threshold is met."""
-        pending = self._observe_pending.get(key, 0)
-        if pending <= 0:
-            return False
-        if interval <= 0:
-            time_ok = True
-        elif key not in self._observe_last:
-            # Never digested: only the message-count path may fire (avoid epoch math).
-            time_ok = False
-        else:
-            time_ok = now - self._observe_last[key] >= interval
-        count_ok = pending >= min_messages
-        return time_ok or count_ok
+        with self._observe_lock:
+            pending = self._observe_pending.get(key, 0)
+            if pending <= 0:
+                return False
+            if interval <= 0:
+                time_ok = True
+            elif key not in self._observe_last:
+                # Never digested: only the message-count path may fire (avoid epoch math).
+                time_ok = False
+            else:
+                time_ok = now - self._observe_last[key] >= interval
+            count_ok = pending >= min_messages
+            return time_ok or count_ok
 
     def _observe_mark_digested(
         self, key: str, now: float, *, digest_rows_max_id: int
     ) -> None:
         """Clear pending count and advance watermark after a digest attempt."""
-        self._observe_pending[key] = 0
-        self._observe_last[key] = now
-        if digest_rows_max_id > 0:
-            self._observe_watermark[key] = max(
-                self._observe_watermark.get(key, 0), digest_rows_max_id
-            )
+        with self._observe_lock:
+            self._observe_pending[key] = 0
+            self._observe_last[key] = now
+            if digest_rows_max_id > 0:
+                self._observe_watermark[key] = max(
+                    self._observe_watermark.get(key, 0), digest_rows_max_id
+                )
 
     def _observe_digest_text(
         self,
@@ -591,7 +814,8 @@ class ChatBot:
         if self._transcript is None:
             body = message.user_text.strip()
             return body, 0
-        after_id = self._observe_watermark.get(key, 0)
+        with self._observe_lock:
+            after_id = self._observe_watermark.get(key, 0)
         if for_impression and message.is_group and message.sender.strip():
             rows = self._transcript.since(
                 message.chat, after_id, sender=message.sender.strip()

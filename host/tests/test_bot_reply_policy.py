@@ -42,6 +42,51 @@ def test_upsert_context_message_limit() -> None:
     assert "# note" in out
 
 
+def test_policy_form_roundtrip_keeps_comments_and_other_keys() -> None:
+    """Labeled form edits rewrite assignment lines and leave comments alone."""
+    from bot.reply_policy import apply_policy_form, read_policy_form
+
+    body = (
+        "# 回复开关\n"
+        "enabled = true\n"
+        "c2c = true\n"
+        "group = true\n"
+        "group_unmentioned = true\n"
+        "group_culture_auto = true\n"
+        "# 同一会话至少间隔 2 分钟才再回一条\n"
+        "min_interval_seconds = 120\n"
+        'speak_mode = "all"\n'
+        'bot_names = ["bot"]\n'
+        "require_keywords = []\n"
+        "prompt_evolution_auto = true\n"
+        "prompt_evolution_min_messages = 50\n"
+    )
+    values = read_policy_form(body)
+    assert values["enabled"] is True
+    assert values["min_interval_seconds"] == 120
+    assert values["speak_mode"] == "all"
+    assert values["bot_names"] == ["bot"]
+    values["enabled"] = False
+    values["group"] = False
+    values["min_interval_seconds"] = 90
+    values["require_keywords"] = ["你好"]
+    values["bot_names"] = ["土豆", "bot"]
+    out = apply_policy_form(body, values)
+    assert "enabled = false" in out
+    assert "group = false" in out
+    assert "group_unmentioned = true" in out
+    assert "group_culture_auto = true" in out
+    assert "min_interval_seconds = 90" in out
+    assert "# 同一会话至少间隔 2 分钟才再回一条" in out
+    assert "prompt_evolution_min_messages = 50" in out
+    assert 'require_keywords = ["你好"]' in out
+    assert 'bot_names = ["土豆", "bot"]' in out
+    again = read_policy_form(out)
+    assert again["group"] is False
+    assert again["require_keywords"] == ["你好"]
+    assert again["bot_names"] == ["土豆", "bot"]
+
+
 def test_skip_group_when_group_off(tmp_path: Path) -> None:
     """Group messages are dropped when group=false."""
     path = tmp_path / "reply_policy.toml"
@@ -127,6 +172,47 @@ def test_decide_allows_empty_emotion_when_on_image(tmp_path: Path) -> None:
     assert gate.decide(with_paths, now=30.0) is None
 
 
+def test_decide_rejects_image_when_on_image_off(tmp_path: Path) -> None:
+    """Image turns respect on_image=false."""
+    path = tmp_path / "reply_policy.toml"
+    path.write_text("on_image = false\n", encoding="utf-8")
+    gate = ReplyGate(path)
+    turn = IncomingTurn(
+        chat="文件传输助手",
+        sender="",
+        text="[图片]",
+        chat_type="friend",
+        content_type="image",
+        image_paths=("/tmp/x.png",),
+    )
+    assert gate.decide(turn, now=1.0) == "kind_off"
+
+
+def test_is_empty_image_turn() -> None:
+    """Placeholder image/emotion without paths is empty; attached paths are not."""
+    from bot.reply_policy import is_empty_image_turn
+
+    empty = IncomingTurn(
+        chat="c",
+        sender="",
+        text="[图片]",
+        chat_type="friend",
+        content_type="image",
+    )
+    filled = IncomingTurn(
+        chat="c",
+        sender="",
+        text="[图片]",
+        chat_type="friend",
+        content_type="image",
+        image_paths=("/tmp/x.png",),
+    )
+    text = IncomingTurn(chat="c", sender="", text="hi", chat_type="friend")
+    assert is_empty_image_turn(empty) is True
+    assert is_empty_image_turn(filled) is False
+    assert is_empty_image_turn(text) is False
+
+
 def test_decide_rejects_empty_emotion_when_on_image_off(tmp_path: Path) -> None:
     """Media-only turns respect on_image=false."""
     path = tmp_path / "reply_policy.toml"
@@ -140,6 +226,119 @@ def test_decide_rejects_empty_emotion_when_on_image_off(tmp_path: Path) -> None:
         content_type="emotion",
     )
     assert gate.decide(empty_emo, now=1.0) == "kind_off"
+
+
+def test_decide_dedupes_same_chat_when_sender_fills_in(tmp_path: Path) -> None:
+    """Preview (empty sender) then full (nickname) must not double-reply.
+
+    Watch can deliver one WeChat line under session ``chat`` then ``chat:nick``;
+    both look @-addressed, so session min_interval alone does not stop the second.
+    """
+    path = tmp_path / "reply_policy.toml"
+    path.write_text(
+        "on_text = true\nmin_interval_seconds = 90\n"
+        'bot_names = ["0x02"]\n',
+        encoding="utf-8",
+    )
+    gate = ReplyGate(path)
+    first = IncomingTurn(
+        chat="0x02测试",
+        sender="",
+        text="@0x02 你能@我吗",
+        chat_type="group",
+        msg_id="abc111",
+    )
+    second = IncomingTurn(
+        chat="0x02测试",
+        sender="白糖",
+        text="@0x02 你能@我吗",
+        chat_type="group",
+        msg_id="abc222",
+    )
+    assert first.session_id == "0x02测试"
+    assert second.session_id == "0x02测试:白糖"
+    assert gate.decide(first, now=100.0) is None
+    assert gate.decide(second, now=108.0) == "dup_inbound"
+
+
+def test_decide_dedupes_same_msg_id(tmp_path: Path) -> None:
+    """Identical bridge message ids are skipped even across session keys."""
+    path = tmp_path / "reply_policy.toml"
+    path.write_text(
+        "on_text = true\nmin_interval_seconds = 90\n"
+        'bot_names = ["0x02"]\n',
+        encoding="utf-8",
+    )
+    gate = ReplyGate(path)
+    a = IncomingTurn(
+        chat="0x02测试",
+        sender="",
+        text="@0x02 hi",
+        chat_type="group",
+        msg_id="same-id",
+    )
+    b = IncomingTurn(
+        chat="0x02测试",
+        sender="白糖",
+        text="@0x02 hi",
+        chat_type="group",
+        msg_id="same-id",
+    )
+    assert gate.decide(a, now=1.0) is None
+    assert gate.decide(b, now=2.0) == "dup_inbound"
+
+
+def test_decide_rejects_voice_when_on_voice_off(tmp_path: Path) -> None:
+    """Voice turns respect on_voice=false even with a transcript."""
+    path = tmp_path / "reply_policy.toml"
+    path.write_text("on_voice = false\non_text = true\n", encoding="utf-8")
+    gate = ReplyGate(path)
+    turn = IncomingTurn(
+        chat="文件传输助手",
+        sender="",
+        text="转写出来的话",
+        chat_type="friend",
+        content_type="voice",
+    )
+    assert gate.decide(turn, now=1.0) == "kind_off"
+
+
+def test_decide_rejects_empty_voice_transcript(tmp_path: Path) -> None:
+    """Placeholder / blank voice STT is skipped as voice_empty."""
+    path = tmp_path / "reply_policy.toml"
+    path.write_text("on_voice = true\non_text = true\n", encoding="utf-8")
+    gate = ReplyGate(path)
+    placeholder = IncomingTurn(
+        chat="文件传输助手",
+        sender="",
+        text="[语音]",
+        chat_type="friend",
+        content_type="voice",
+    )
+    blank = IncomingTurn(
+        chat="文件传输助手",
+        sender="",
+        text="",
+        chat_type="friend",
+        content_type="voice",
+    )
+    assert gate.decide(placeholder, now=1.0) == "voice_empty"
+    assert gate.decide(blank, now=30.0) == "voice_empty"
+
+
+def test_decide_allows_voice_with_transcript(tmp_path: Path) -> None:
+    """Voice with real STT text is allowed when on_voice and on_text are on."""
+    path = tmp_path / "reply_policy.toml"
+    path.write_text("on_voice = true\non_text = true\n", encoding="utf-8")
+    gate = ReplyGate(path)
+    turn = IncomingTurn(
+        chat="文件传输助手",
+        sender="",
+        text="你好，这是语音转写",
+        chat_type="friend",
+        content_type="voice",
+    )
+    assert gate.decide(turn, now=1.0) is None
 
 
 def test_group_empty_emotion_auto_needs_active_thread(tmp_path: Path) -> None:
@@ -193,3 +392,32 @@ def test_abandon_reply_slot_frees_min_interval(tmp_path: Path) -> None:
     assert gate.decide(first, now=10.0) is None
     gate.abandon_reply_slot()
     assert gate.decide(_dm("二"), now=11.0) is None
+
+
+def test_cross_thread_abandon_does_not_steal_other_slot(tmp_path: Path) -> None:
+    """Each thread owns its decide() reservation; abandon must not pop another's."""
+    import threading
+
+    path = tmp_path / "reply_policy.toml"
+    path.write_text("min_interval_seconds = 60\n", encoding="utf-8")
+    gate = ReplyGate(path)
+    barrier = threading.Barrier(2)
+    results: dict[str, str | None] = {}
+
+    def worker(name: str, chat: str, stamp: float) -> None:
+        turn = IncomingTurn(chat=chat, sender="", text="hi", chat_type="friend")
+        assert gate.decide(turn, now=stamp) is None
+        barrier.wait()
+        # Peer may abandon/confirm its own slot; ours must still be confirmable.
+        gate.confirm_reply_slot()
+        results[name] = "ok"
+
+    t1 = threading.Thread(target=worker, args=("a", "会话甲", 10.0))
+    t2 = threading.Thread(target=worker, args=("b", "会话乙", 10.0))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert results == {"a": "ok", "b": "ok"}
+    assert gate.decide(_dm("丙"), now=40.0) is None
+    gate.abandon_reply_slot()

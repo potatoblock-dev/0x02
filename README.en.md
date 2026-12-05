@@ -13,12 +13,15 @@ A self-hostable **personal WeChat group chat bot**: official **Linux WeChat** ru
 
 | Repo | Role |
 |------|------|
-| [potatoblock-dev/0x02](https://github.com/potatoblock-dev/0x02) | **Monorepo delivery:** `bridge/` + `host/`; install from this README |
-| [baitang-bt/Callus-Bridge](https://github.com/baitang-bt/Callus-Bridge) | Upstream GUI bridge (agent / AT-SPI / container) |
-| [potatoblock-dev/WeJamBot](https://github.com/potatoblock-dev/WeJamBot) | Historical host + contract evolution (compare with `host/`) |
-| [baitang-bt/0x01](https://github.com/baitang-bt/0x01) | QQ official-bot chat brain (same product family) |
+| [potatoblock-dev/0x02](https://github.com/potatoblock-dev/0x02) | **Bundle / delivery SoT:** `bridge/` + `host/` (incl. `host/console/`); install from this README |
+| [baitang-bt/Callus-Bridge](https://github.com/baitang-bt/Callus-Bridge) | Upstream dev repo for `bridge/` (agent / AT-SPI / container); this repo carries a snapshot |
+| [potatoblock-dev/WeJamBot](https://github.com/potatoblock-dev/WeJamBot) | Historical host and contract evolution line, now archived; content merged into `host/` |
+| [baitang-bt/MalusCallus](https://github.com/baitang-bt/MalusCallus) | Windows/UIA experiment branch of the bridge; archived, not used in daily runs |
+| [baitang-bt/0x01](https://github.com/baitang-bt/0x01) | QQ official-bot chat brain (same product family, separate channel) |
 
-Day-to-day pushes and releases should target **this `0x02` repo**, not the legacy name `WeJambBot_0x02`.
+The console is **not a separate repo**: `host/console/` reads stores from `bot.*` directly, so
+splitting it out would first require a shared core package. Day-to-day pushes and releases target
+**this `0x02` repo**; `bridge/` changes land upstream in Callus-Bridge first, then get synced here.
 
 ---
 
@@ -54,10 +57,13 @@ This repo does **not** ship openclaw (ilink) as the default path: it cannot reli
 
 ```
 bridge/     Callus GUI bridge: agent, docker, proto, wejam stub
-host/       Host brain: bot, wejam client, console, unit tests
+host/       Host: bot brain, console (PyQt6), wejam client, unit tests
 examples/   Example personas (sample / template)
 configs/    reply_policy examples
 ```
+
+`host/bot/` has no GUI imports; the console lives in `host/console/` and depends on `bot.*` only.
+Entry points: `python -m console` for the console, `python -m bot` for the brain.
 
 ---
 

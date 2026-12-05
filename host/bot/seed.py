@@ -31,6 +31,13 @@ def seed_runtime_files(settings: Settings) -> None:
         (evo_root / sub).mkdir(parents=True, exist_ok=True)
     _touch(settings.reply_policy_path)
     _touch(settings.personas_index_path)
+    settings.stickers_dir.mkdir(parents=True, exist_ok=True)
+    if not settings.stickers_index_path.is_file():
+        settings.stickers_index_path.write_text(
+            "# Local outbound stickers under data/stickers/.\n"
+            "# Add via console drag-import; model may embed [[sticker:id]].\n",
+            encoding="utf-8",
+        )
 
 
 def _seed_persona_pack(settings: Settings, pack_id: str) -> None:

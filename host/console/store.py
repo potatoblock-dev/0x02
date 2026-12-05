@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bot.admin import bot_control, docker_control, env_settings
-from bot.admin.docker_control import DockerSnapshot
+from . import bot_control, docker_control, env_settings
+from .docker_control import DockerSnapshot
 from bot.allowlist import load_allow_chats, save_allow_chats
 from bot.config import load_settings
 from bot.group_culture.store import GroupCultureStore
 from bot.bot_mode import bot_mode_label, load_bot_mode, save_bot_mode, toggle_bot_mode
 from bot.identity.directory import IdentityDirectory
 from bot.impression.store import ImpressionStore
+from bot.memory.store import MemoryStore
 from bot.personas.catalog import PersonaCatalog
 from bot.prompt_evolution.store import PromptEvolutionStore
 from bot.reply_policy import (
@@ -129,6 +130,29 @@ def load_transcript_messages(chat: str, limit: int = 200) -> list[TranscriptRow]
     return _transcript_store().recent(chat, limit)
 
 
+def _memory_store() -> MemoryStore:
+    """Short-term LLM history store co-located with the transcript SQLite file."""
+    settings = load_settings()
+    return MemoryStore(settings.data_dir / "bot.sqlite3", settings.memory_max_turns)
+
+
+def clear_chat_context(chat: str) -> dict[str, int]:
+    """Wipe transcript + short memory for one chat; leave impressions untouched."""
+    title = (chat or "").strip()
+    if not title:
+        return {"transcript": 0, "memory": 0}
+    transcript_n = _transcript_store().clear_chat(title)
+    memory_n = _memory_store().clear_chat(title)
+    return {"transcript": transcript_n, "memory": memory_n}
+
+
+def clear_all_context() -> dict[str, int]:
+    """Wipe all transcript + short memory rows; leave impressions untouched."""
+    transcript_n = _transcript_store().clear_all()
+    memory_n = _memory_store().clear_all()
+    return {"transcript": transcript_n, "memory": memory_n}
+
+
 def bot_snapshot() -> BotSnapshot:
     """Return bot process and config summary for the dashboard."""
     settings = load_settings()
@@ -171,6 +195,12 @@ def start_wejam_container() -> DockerSnapshot:
 def stop_wejam_container() -> DockerSnapshot:
     """Stop the WeChat session container."""
     docker_control.stop_session()
+    return docker_control.docker_snapshot()
+
+
+def restart_wejam_container() -> DockerSnapshot:
+    """Restart the WeChat session container and wait until gRPC answers."""
+    docker_control.restart_session()
     return docker_control.docker_snapshot()
 
 
@@ -225,6 +255,23 @@ def save_persona_file(persona_id: str, filename: str, text: str) -> Path:
 def add_persona_file(persona_id: str, filename: str) -> Path:
     """Create an empty txt in a pack."""
     return _persona_catalog().add_file(persona_id, filename)
+
+
+def read_persona_aliases(persona_id: str) -> str:
+    """Return the aliases line from a pack's persona.txt, or empty."""
+    from bot.personas.catalog import read_persona_aliases as _read_aliases
+
+    return _read_aliases(_persona_catalog().read_file(persona_id, "persona.txt"))
+
+
+def update_persona_names(
+    persona_id: str, *, new_id: str, title: str, aliases: str
+) -> str:
+    """Write display title, folder id, and aliases. Returns the id now on disk."""
+    entry = _persona_catalog().update_names(
+        persona_id, new_id=new_id, title=title, aliases=aliases
+    )
+    return entry.id
 
 
 def new_persona_pack(persona_id: str, title: str = "") -> dict[str, object]:
@@ -411,6 +458,16 @@ def link_impression_alias(person_id: str, chat: str, nick: str = "") -> str:
     return _identity_directory().link_alias(person_id, chat, nick)
 
 
+def unlink_impression_alias(chat: str, nick: str = "") -> bool:
+    """Remove one chat+nick alias without deleting the impression file."""
+    return _identity_directory().unlink_alias(chat, nick)
+
+
+def delete_impression_person(person_id: str) -> bool:
+    """Delete one person_id: all aliases plus the impression JSON."""
+    return _identity_directory().delete_person(person_id)
+
+
 def read_allow_chats() -> list[str]:
     """Return allowed WeChat session names."""
     names = load_allow_chats(load_settings().allow_chats_path)
@@ -504,6 +561,93 @@ def knowledge_dir() -> Path:
     path = settings.data_dir / "knowledge"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def stickers_dir() -> Path:
+    """Return the local outbound stickers folder (manual library)."""
+    settings = load_settings()
+    seed_runtime_files(settings)
+    path = settings.stickers_dir
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def stickers_index_path() -> Path:
+    """Return stickers.toml path used by the catalog."""
+    settings = load_settings()
+    seed_runtime_files(settings)
+    return settings.stickers_index_path
+
+
+def list_stickers() -> list[dict[str, Any]]:
+    """Return catalog rows currently resolvable on disk."""
+    from bot.stickers.catalog import StickerCatalog
+
+    catalog = StickerCatalog(stickers_index_path(), stickers_dir())
+    rows: list[dict[str, Any]] = []
+    for sticker_id in catalog.known_ids():
+        path = catalog.path_for(sticker_id)
+        rows.append(
+            {
+                "id": sticker_id,
+                "file": path.name if path is not None else "",
+                "description": catalog.description_for_id(sticker_id),
+                "path": str(path) if path is not None else "",
+            }
+        )
+    return rows
+
+
+def import_sticker_files(
+    paths: list[Path],
+    *,
+    metas: dict[str, tuple[str, str]] | None = None,
+) -> list[str]:
+    """Import image files into the sticker library; return imported ids.
+
+    ``metas`` maps absolute path string → (sticker_id, description).
+    """
+    from bot.stickers.format import STICKER_IMPORT_SUFFIXES
+    from bot.stickers.library import StickerLibrary
+
+    library = StickerLibrary(stickers_dir(), stickers_index_path())
+    imported: list[str] = []
+    meta_map = metas or {}
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in STICKER_IMPORT_SUFFIXES:
+            continue
+        sticker_id = ""
+        description = ""
+        meta = meta_map.get(str(path.resolve())) or meta_map.get(str(path))
+        if meta is not None:
+            sticker_id, description = meta
+        entry = library.import_file(
+            path, sticker_id=sticker_id, description=description
+        )
+        if entry is not None:
+            imported.append(entry.id)
+    return imported
+
+
+def update_sticker(
+    sticker_id: str,
+    *,
+    new_id: str,
+    description: str,
+) -> str:
+    """Rename sticker id and/or description; return the resulting id."""
+    from bot.stickers.library import StickerLibrary
+
+    library = StickerLibrary(stickers_dir(), stickers_index_path())
+    entry = library.update_entry(
+        sticker_id,
+        new_id=new_id,
+        description=description,
+    )
+    return entry.id
 
 
 def list_group_cultures() -> list[dict[str, Any]]:

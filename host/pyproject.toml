@@ -26,7 +26,7 @@ bot = [
 [project.scripts]
 wejam = "wejam.cli:main"
 wejam-bot = "bot.runner:main"
-wejam-admin = "bot.admin.desktop:main"
+wejam-admin = "console.desktop:main"
 
 # stub 由 scripts/gen-proto.sh 生成，作为独立包一起安装
 [tool.setuptools.packages.find]

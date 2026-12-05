@@ -5,7 +5,7 @@ import grpc
 
 from .v1 import wejam_pb2, wejam_pb2_grpc
 
-DEFAULT_TARGET = os.environ.get("WEJAM_TARGET", "127.0.0.1:7701")
+DEFAULT_TARGET = os.environ.get("WEJAM_TARGET", "127.0.0.1:7700")
 
 PHASE_NAME = {
     wejam_pb2.LOGIN_PHASE_UNSPECIFIED: "UNSPECIFIED",
@@ -53,14 +53,8 @@ class Client:
         """订阅登录状态变化，逐条 yield。"""
         return self._stub.WatchLogin(wejam_pb2.WatchLoginRequest(), timeout=timeout)
 
-    def qr_code(self, refresh=False):
-        """Pull the login QR. refresh=True re-decodes the code on screen."""
-        metadata = (("x-wejam-qr-refresh", "1"),) if refresh else None
-        return self._stub.GetLoginQRCode(
-            wejam_pb2.GetLoginQRCodeRequest(),
-            timeout=self.timeout,
-            metadata=metadata,
-        )
+    def qr_code(self):
+        return self._stub.GetLoginQRCode(wejam_pb2.GetLoginQRCodeRequest(), timeout=self.timeout)
 
     def submit_login(self):
         return self._stub.SubmitLogin(wejam_pb2.SubmitLoginRequest(), timeout=self.timeout)
@@ -90,6 +84,17 @@ class Client:
     def send_text(self, chat, text):
         req = wejam_pb2.SendTextRequest(chat=chat, text=text)
         return self._stub.SendText(req, timeout=self.timeout)
+
+    def send_image(self, chat, data, mime=""):
+        """Callus additive: paste image/GIF bytes into the chat."""
+        req = wejam_pb2.SendImageRequest(
+            chat=chat or "",
+            data=bytes(data or b""),
+            mime=mime or "",
+        )
+        # Open chat + clipboard paste needs more headroom than plain SendText.
+        timeout = max(float(self.timeout or 30), 90.0)
+        return self._stub.SendImage(req, timeout=timeout)
 
     def invoke_message(self, chat, index, action):
         req = wejam_pb2.InvokeMessageRequest(chat=chat, index=index, action=action)

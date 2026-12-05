@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from bot.admin.log_view import is_error_line, is_warning_line
+from .log_view import is_error_line, is_warning_line
 
 TITLE_BASE = "WeJam 闲聊控制台"
 LIGHT_OFF = "🔴"

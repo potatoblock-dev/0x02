@@ -3,6 +3,10 @@
 active = "default"
 
 [[persona]]
+id = "baitang"
+title = "白糖"
+
+[[persona]]
 id = "default"
 title = "默认·群聊搭子"
 

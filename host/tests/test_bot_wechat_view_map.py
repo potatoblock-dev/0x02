@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bot.admin.wechat_view import map_label_to_frame, png_size
+from console.wechat_view import map_label_to_frame, png_size
 
 
 def test_png_size_reads_ihdr() -> None:

@@ -195,14 +195,28 @@ class ConsoleNav(QWidget):
         self.page_changed.emit(self._current_section, page_key)
 
     def _rebuild_segments(self) -> None:
-        """Rebuild the secondary segment row for the current section."""
+        """Rebuild the secondary segment row, dropping leftover buttons and spacers.
+
+        Spacers used to stay in the row, so after a few section changes the last
+        button (配置 / API) was laid out past the window edge and could not be hit.
+        """
+        self._segment_group.blockSignals(True)
         while self._segment_buttons:
             btn = self._segment_buttons.pop()
             self._segment_group.removeButton(btn)
+            self._segment_layout.removeWidget(btn)
+            btn.setParent(None)
             btn.deleteLater()
+        while self._segment_layout.count():
+            item = self._segment_layout.takeAt(0)
+            leftover = item.widget()
+            if leftover is not None:
+                leftover.setParent(None)
+                leftover.deleteLater()
         section = self._sections[self._current_section]
         if not section.pages:
             self._segment_bar.hide()
+            self._segment_group.blockSignals(False)
             return
         self._segment_bar.show()
         current = self._current_page[self._current_section]
@@ -210,11 +224,12 @@ class ConsoleNav(QWidget):
             btn = QPushButton(page.title)
             btn.setCheckable(True)
             btn.setObjectName("consoleSegment")
-            btn.setChecked(page.key == current)
             self._segment_group.addButton(btn, index)
+            btn.setChecked(page.key == current)
             self._segment_layout.addWidget(btn)
             self._segment_buttons.append(btn)
         self._segment_layout.addStretch(1)
+        self._segment_group.blockSignals(False)
 
     def _apply_stack(self) -> None:
         """Show the stack page for the current section/page pair."""

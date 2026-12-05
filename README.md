@@ -14,12 +14,14 @@
 
 | 仓库 | 角色 |
 |------|------|
-| [potatoblock-dev/0x02](https://github.com/potatoblock-dev/0x02) | **一体交付仓**：`bridge/` + `host/`，安装以本 README 为准 |
-| [baitang-bt/Callus-Bridge](https://github.com/baitang-bt/Callus-Bridge) | GUI 桥上游开发仓（agent / AT-SPI / 容器） |
-| [potatoblock-dev/WeJamBot](https://github.com/potatoblock-dev/WeJamBot) | 历史宿主 + 契约演进线（可与 host 对照） |
-| [baitang-bt/0x01](https://github.com/baitang-bt/0x01) | QQ 官方机器人闲聊脑（同系列产品） |
+| [potatoblock-dev/0x02](https://github.com/potatoblock-dev/0x02) | **总包 / 交付 SoT**：`bridge/` + `host/`（含 `host/console/`），安装以本 README 为准 |
+| [baitang-bt/Callus-Bridge](https://github.com/baitang-bt/Callus-Bridge) | `bridge/` 的上游开发仓（agent / AT-SPI / 容器）。本仓 `bridge/` 是它的快照 |
+| [potatoblock-dev/WeJamBot](https://github.com/potatoblock-dev/WeJamBot) | 历史宿主与契约演进线，已降为历史参考（内容已并入 `host/`） |
+| [baitang-bt/MalusCallus](https://github.com/baitang-bt/MalusCallus) | 桥的 Windows/UIA 实验分支，已归档，不参与日常运行 |
+| [baitang-bt/0x01](https://github.com/baitang-bt/0x01) | QQ 官方机器人闲聊脑（同系列产品，独立渠道） |
 
-日常推送 / 发版请以 **本仓 `0x02`** 为准；不要默认推到旧名 `WeJambBot_0x02`。
+控制台**不单独成仓**：`host/console/` 直接读 `bot.*` 的 store，拆仓需先抽公共层，暂不做。
+日常推送 / 发版请以 **本仓 `0x02`** 为准；`bridge/` 的改动先合上游 Callus-Bridge，再同步到本仓。
 
 ---
 
@@ -55,10 +57,13 @@
 
 ```
 bridge/     Callus GUI 桥：agent、docker、proto、wejam stub
-host/       宿主大脑：bot、wejam 客户端、控制台、单测
+host/       宿主：bot 脑、console 控制台（PyQt6）、wejam 客户端、单测
 examples/   示例人设（sample / template）
 configs/    reply_policy 示例
 ```
+
+`host/bot/` 不含任何 GUI import；控制台在 `host/console/`，只单向依赖 `bot.*`。
+入口：`python -m console`（`python -m console.desktop` 亦可），脑是 `python -m bot`。
 
 ---
 

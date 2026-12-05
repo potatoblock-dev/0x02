@@ -19,8 +19,40 @@ sys.path.insert(0, os.path.normpath(os.path.join(_HERE, "..")))
 
 from wejam.v1 import wejam_pb2, wejam_pb2_grpc  # noqa: E402
 
-from . import accessibility, badges, chat, geometry, login, message_actions, selflog, session_account, wechat_info  # noqa: E402
+from . import accessibility, badges, capture, chat, enrich, geometry, login, message_actions, selflog, session_account, wechat_info  # noqa: E402
 from . import input as inputmod  # noqa: E402
+
+
+def _dict_to_message(m: dict, *, preview_only: bool = False) -> wejam_pb2.Message:
+    """Build a wire Message from a chat.list_messages / capture row dict."""
+    attachments = []
+    for row in m.get("attachments") or []:
+        if not isinstance(row, dict):
+            continue
+        attachments.append(
+            wejam_pb2.MediaAttachment(
+                kind=str(row.get("kind") or ""),
+                path=str(row.get("path") or ""),
+                sha256=str(row.get("sha256") or ""),
+                sampled=bool(row.get("sampled")),
+                frame_index=int(row.get("frame_index") or 0),
+            )
+        )
+    return wejam_pb2.Message(
+        id=m.get("id", ""),
+        chat=m.get("chat", ""),
+        sender=m.get("sender", ""),
+        text=m.get("text", ""),
+        time_text=m.get("time_text", ""),
+        kind=getattr(wejam_pb2, f"MESSAGE_KIND_{m.get('kind', 'TEXT')}"),
+        index=int(m.get("index", 0) or 0),
+        preview_only=preview_only,
+        from_self=selflog.is_own(m.get("chat", ""), m.get("text", "")),
+        content_type=m.get("content_type", "text"),
+        attachments=attachments,
+        quote_text=m.get("quote_text", "") or "",
+        quote_sender=m.get("quote_sender", "") or "",
+    )
 
 PORT = int(os.environ.get("WEJAM_PORT", "7700"))
 PHASE_TO_PROTO = {
@@ -142,14 +174,7 @@ class WeJamServicer(wejam_pb2_grpc.WeJamServicer):
             chat=name,
             chat_type=info["chat_type"],
             member_count=info["member_count"],
-            messages=[wejam_pb2.Message(
-                id=m["id"], chat=m["chat"], sender=m["sender"], text=m["text"],
-                time_text=m["time_text"],
-                kind=getattr(wejam_pb2, f"MESSAGE_KIND_{m['kind']}"),
-                index=m["index"],
-                from_self=selflog.is_own(m["chat"], m["text"]),
-                content_type=m.get("content_type", "text"),
-            ) for m in msgs],
+            messages=[_dict_to_message(m) for m in msgs],
         )
 
     def WatchMessages(self, request, context):
@@ -190,11 +215,30 @@ class WeJamServicer(wejam_pb2_grpc.WeJamServicer):
         mid = hashlib.sha1(
             f"{c['name']}|{c['last_message']}|{c['last_time']}|{c['unread_count']}".encode()
         ).hexdigest()[:16]
+        from .quote_parse import parse_quote_message
+
+        quote_text = ""
+        quote_sender = ""
+        content_type = "text"
+        parts = parse_quote_message(c["last_message"]) or parse_quote_message(text)
+        if parts is not None:
+            content_type = "quote"
+            quote_text = parts.quote_text
+            quote_sender = parts.quote_sender
+            if parts.body.strip():
+                text = parts.body.strip()
         return wejam_pb2.Message(
-            id=mid, chat=c["name"], sender=sender, text=text,
-            time_text=c["last_time"], kind=wejam_pb2.MESSAGE_KIND_TEXT,
+            id=mid,
+            chat=c["name"],
+            sender=sender,
+            text=text,
+            time_text=c["last_time"],
+            kind=wejam_pb2.MESSAGE_KIND_TEXT,
             preview_only=True,
             from_self=selflog.is_own(c["name"], c["last_message"]),
+            content_type=content_type,
+            quote_text=quote_text,
+            quote_sender=quote_sender,
         )
 
     def _watch_global(self, context):
@@ -261,12 +305,7 @@ class WeJamServicer(wejam_pb2_grpc.WeJamServicer):
                 yield wejam_pb2.MessageEvent(
                     chat=target,
                     at_unix_ms=int(time.time() * 1000),
-                    added=[wejam_pb2.Message(
-                        id=m["id"], chat=m["chat"], sender=m["sender"],
-                        text=m["text"], time_text=m["time_text"],
-                        kind=getattr(wejam_pb2, f"MESSAGE_KIND_{m['kind']}"),
-                        index=m["index"],
-                        from_self=selflog.is_own(m["chat"], m["text"])) for m in added],
+                    added=[_dict_to_message(m) for m in added],
                 )
             time.sleep(1.5)
 
@@ -274,9 +313,76 @@ class WeJamServicer(wejam_pb2_grpc.WeJamServicer):
         ok, detail = chat.send_text(request.chat, request.text)
         return wejam_pb2.SendResult(ok=ok, detail=detail)
 
+    def SendImage(self, request, context):
+        """Paste image/GIF bytes into the chat via clipboard."""
+        ok, detail = chat.send_image(
+            request.chat, bytes(request.data or b""), mime=request.mime or ""
+        )
+        return wejam_pb2.SendResult(ok=ok, detail=detail)
+
     def InvokeMessage(self, request, context):
         ok, detail, text = message_actions.invoke(request.chat, request.index, request.action)
         return wejam_pb2.InvokeMessageResult(ok=ok, detail=detail, text=text)
+
+    def ReadLatest(self, request, context):
+        """Newest bubble in the opened chat (fills sender / quote / voice STT)."""
+        try:
+            name, latest, info = capture.read_latest(request.chat)
+        except RuntimeError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+        if latest is None:
+            return wejam_pb2.ReadLatestResponse(
+                chat=name,
+                chat_type=info.get("chat_type", ""),
+                member_count=int(info.get("member_count") or 0),
+            )
+        # Voice STT / image crop on ReadLatest only (not Watch) to avoid UI spam.
+        ctype = (latest.get("content_type") or "").strip().lower()
+        if ctype == "voice":
+            latest = enrich.enrich_voice_transcript(latest)
+        elif ctype in {"image", "emotion"}:
+            latest = enrich.enrich_media_attachments(latest)
+        return wejam_pb2.ReadLatestResponse(
+            chat=name,
+            message=_dict_to_message(latest),
+            chat_type=info.get("chat_type", ""),
+            member_count=int(info.get("member_count") or 0),
+        )
+
+    def ReadContext(self, request, context):
+        """Scroll-collect up to ``limit`` messages for reply history / quote fallback."""
+        try:
+            name, msgs, info = capture.read_context(request.chat, request.limit)
+        except RuntimeError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+        return wejam_pb2.ReadContextResponse(
+            chat=name,
+            messages=[_dict_to_message(m) for m in msgs],
+            chat_type=info.get("chat_type", ""),
+            member_count=int(info.get("member_count") or 0),
+        )
+
+    def CaptureMessageMedia(self, request, context):
+        """Crop sticker/image frames for one bubble index."""
+        ok, detail, rows = capture.capture_message_media(
+            request.chat,
+            request.index,
+            max_frames=request.max_frames,
+            interval_ms=request.interval_ms,
+        )
+        attachments = [
+            wejam_pb2.MediaAttachment(
+                kind=row.get("kind", ""),
+                path=row.get("path", ""),
+                sha256=row.get("sha256", ""),
+                sampled=bool(row.get("sampled")),
+                frame_index=int(row.get("frame_index") or 0),
+            )
+            for row in rows
+        ]
+        return wejam_pb2.CaptureMessageMediaResponse(
+            ok=ok, detail=detail, attachments=attachments
+        )
 
     def GetBadges(self, request, context):
         items, unread_chats, unread_msgs = badges.scan_badges()

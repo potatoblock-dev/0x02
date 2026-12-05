@@ -1,6 +1,6 @@
 """Window-title status emoji from process health and log lines."""
 
-from bot.admin.status_light import (
+from console.status_light import (
     LIGHT_BUSY,
     LIGHT_OFF,
     LIGHT_ON,

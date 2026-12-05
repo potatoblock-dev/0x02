@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parent.parent.parent
+_ROOT = Path(__file__).resolve().parent.parent
 _PID_FILE = _ROOT / "data" / "bot.pid"
 _START = _ROOT / "scripts" / "start-bot.sh"
 _STOP = _ROOT / "scripts" / "stop-bot.sh"
